@@ -857,27 +857,48 @@ function inRange(dateStr, from, to) {
 }
 
 // ─── FETCH DATA ───────────────────────────────────────────────────────────────
-async function fetchSheet(sheetName) {
-  const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}`;
-  try {
-    const res = await fetch(url);
-    const text = await res.text();
-    const json = JSON.parse(text.match(/google\.visualization\.Query\.setResponse\(([\s\S]*)\)/)[1]);
-    const cols = json.table.cols.map(c => c.label);
-    const rows = (json.table.rows || []).map(r => {
-      const obj = {};
-      r.c.forEach((cell, i) => {
-        obj[cols[i]] = cell ? cell.v : '';
-      });
-      return obj;
-    });
-    return rows;
-  } catch(e) {
-    return [];
+  // Parse gviz date "Date(2026,2,26)" -> "2026-03-26" (month is 0-indexed in gviz)
+  function parseGvizDate(v) {
+    if (!v) return '';
+    if (typeof v === 'string' && v.startsWith('Date(')) {
+      const parts = v.replace('Date(', '').replace(')', '').split(',');
+      const year = parts[0];
+      const month = String(parseInt(parts[1]) + 1).padStart(2, '0');
+      const day = String(parseInt(parts[2])).padStart(2, '0');
+      return year + '-' + month + '-' + day;
+    }
+    return typeof v === 'string' ? v.substring(0, 10) : String(v || '');
   }
-}
 
-async function loadData() {
+  async function fetchSheet(sheetName) {
+    const url = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/gviz/tq?tqx=out:json&sheet=${encodeURIComponent(sheetName)}`;
+    try {
+      const res = await fetch(url);
+      const text = await res.text();
+      const match = text.match(/google\.visualization\.Query\.setResponse\(([\s\S]*)\);?\s*$/);
+      if (!match) { console.error('gviz parse error for sheet:', sheetName); return []; }
+      const json = JSON.parse(match[1]);
+      const cols = json.table.cols.map(c => c.label);
+      const rows = (json.table.rows || []).map(r => {
+        const obj = {};
+        r.c.forEach((cell, i) => {
+          if (!cell || cell.v === null || cell.v === undefined) {
+            obj[cols[i]] = '';
+          } else if (typeof cell.v === 'string' && cell.v.startsWith('Date(')) {
+            obj[cols[i]] = parseGvizDate(cell.v);
+          } else {
+            obj[cols[i]] = String(cell.v);
+          }
+        });
+        return obj;
+      });
+      return rows;
+    } catch(e) {
+      console.error('fetchSheet error for', sheetName, ':', e);
+      return [];
+    }
+  }
+  async function loadData() {
   document.getElementById('empTableBody').innerHTML = '<div class="loading"><div class="spinner"></div>ЗАГРУЗКА...</div>';
 
   const [logRows, eveningRows] = await Promise.all([
@@ -921,160 +942,148 @@ function applyFilters() {
 }
 
 // ─── STATS ────────────────────────────────────────────────────────────────────
-function renderStats(log, evening) {
-  const tasks = log.filter(r => r['Тип'] === 'Задача' || r['Тип'] === 'Тест');
-  const orders = log.filter(r => r['Тип'] === 'Поручение');
-  const ordersAccepted = orders.filter(r => r['Статус'] === 'Принято' || r['Статус'] === 'Согласовано');
-
-  const done = evening.filter(r => {
-    const s = (r['EveningStatus'] || '').toLowerCase();
-    return s.includes('выполнено') || s.includes('выполнен');
-  }).length;
-
-  const failed = evening.filter(r => {
-    const s = (r['EveningStatus'] || '').toLowerCase();
-    return s.includes('не выполнено') || s.includes('не выполнен');
-  }).length;
-
-  const total = done + failed || 1;
-  const pct = Math.round(done / total * 100);
-
-  document.getElementById('statDone').textContent = done;
-  document.getElementById('statDoneSub').textContent = `из ${done + failed} с отчётом`;
-  document.getElementById('statFailed').textContent = failed;
-  document.getElementById('statFailedSub').textContent = 'задач не выполнено';
-  document.getElementById('statPct').textContent = pct + '%';
-  document.getElementById('statPctSub').textContent = pct >= 80 ? '✓ Выше нормы' : pct >= 60 ? '~ В норме' : '✗ Ниже нормы';
-  document.getElementById('statOrders').textContent = ordersAccepted.length;
-  document.getElementById('statOrdersSub').textContent = `из ${orders.length} поставленных`;
-}
-
-// ─── EMPLOYEE TABLE ───────────────────────────────────────────────────────────
-function renderEmployeeTable(log, evening, empF, deptF) {
-  let emps = EMPLOYEES;
-  if (empF !== 'all') emps = emps.filter(e => e.name === empF);
-  if (deptF !== 'all') emps = emps.filter(e => e.dept === deptF);
-
-  if (emps.length === 0) {
-    document.getElementById('empTableBody').innerHTML = '<div class="empty">НЕТ ДАННЫХ ДЛЯ ВЫБРАННЫХ ФИЛЬТРОВ</div>';
-    return;
+  // ─── STATS ──────────────────────────────────────────────────────────────────────
+  function getStatus(s) {
+    const lower = (s || '').toLowerCase();
+    if (lower.includes('не выполнено')) return 'failed';
+    if (lower.includes('выполнено')) return 'done';
+    if (lower.includes('в процессе')) return 'progress';
+    return 'other';
   }
 
-  let html = `
-    <div class="emp-row header-row">
-      <div class="col-label">Сотрудник</div>
-      <div class="col-label" style="text-align:center">Задачи</div>
-      <div class="col-label">Прогресс</div>
-      <div class="col-label" style="text-align:right">%</div>
-      <div class="col-label" style="text-align:center">Поручения</div>
-      <div class="col-label" style="text-align:center">Статус</div>
-    </div>`;
+  function renderStats(log, evening) {
+    const tasks = log.filter(r => r['Тип'] === 'Задача');
+    const orders = log.filter(r => r['Тип'] === 'Поручение');
+    const ordersTotal = orders.length;
+    const ordersDone = evening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
 
-  emps.forEach(emp => {
-    const empLog = log.filter(r => r['Имя'] === emp.name);
-    const empEvening = evening.filter(r => r['Имя'] === emp.name);
+    const done = evening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+    const failed = evening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
+    const inProgress = evening.filter(r => getStatus(r['EveningStatus']) === 'progress').length;
+    const withReport = evening.length;
+    const pct = (done + failed) > 0 ? Math.round(done / (done + failed + inProgress) * 100) : 0;
 
-    const tasks = empLog.filter(r => r['Тип'] === 'Задача' || r['Тип'] === 'Тест').length;
-    const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
+    // Count tasks and orders from Log sheet
+    const taskCount = tasks.length;
+    const orderCount = orders.length;
 
-    const done = empEvening.filter(r => (r['EveningStatus']||'').toLowerCase().includes('выполнено')).length;
-    const total = empEvening.length || 1;
-    const pct = empEvening.length ? Math.round(done / total * 100) : 0;
+    document.getElementById('statDone').textContent = done;
+    document.getElementById('statDoneSub').textContent = `из ${withReport} с отчётом`;
+    document.getElementById('statFailed').textContent = failed;
+    document.getElementById('statFailedSub').textContent = 'задач не выполнено';
+    document.getElementById('statPct').textContent = pct + '%';
+    document.getElementById('statPctSub').textContent = pct >= 80 ? '✓ Выше нормы' : pct >= 60 ? '~ В норме' : '✗ Ниже нормы';
+    document.getElementById('statOrders').textContent = ordersDone;
+    document.getElementById('statOrdersSub').textContent = `из ${orderCount} поставленных`;
+  }
+    function renderEmployeeTable(log, evening, empF, deptF) {
+    let emps = EMPLOYEES;
+    if (empF !== 'all') emps = emps.filter(e => e.name === empF);
+    if (deptF !== 'all') emps = emps.filter(e => e.dept === deptF);
 
-    const color = emp.color;
-    const statusClass = pct >= 80 ? 'good' : pct >= 50 ? 'warn' : empEvening.length ? 'bad' : 'warn';
-    const statusText = pct >= 80 ? 'В НОРМЕ' : pct >= 50 ? 'ЧАСТИЧНО' : empEvening.length ? 'РИСК' : 'НЕТ ОТЧ.';
+    if (emps.length === 0) {
+      document.getElementById('empTableBody').innerHTML = '<div class="empty">НЕТ ДАННЫХ ДЛЯ ВЫБРАННЫХ ФИЛЬТРОВ</div>';
+      return;
+    }
 
-    html += `
-      <div class="emp-row" onclick="openModal('${emp.name}')">
-        <div>
-          <div class="emp-name">${emp.name}</div>
-          <div class="emp-dept">${emp.dept}</div>
-        </div>
-        <div class="emp-count" style="color:${color}">${tasks}</div>
-        <div>
-          <div class="progress-bar">
-            <div class="progress-fill" style="width:${pct}%;background:${color}"></div>
+    let html = `
+      <div class="emp-row header-row">
+        <div class="col-label">Сотрудник</div>
+        <div class="col-label" style="text-align:center">Задачи</div>
+        <div class="col-label">Прогресс</div>
+        <div class="col-label" style="text-align:right">%</div>
+        <div class="col-label" style="text-align:center">Поручения</div>
+        <div class="col-label" style="text-align:center">Статус</div>
+      </div>`;
+
+    emps.forEach(emp => {
+      const empLog = log.filter(r => r['Имя'] === emp.name);
+      const empEvening = evening.filter(r => r['Имя'] === emp.name);
+      const tasks = empLog.filter(r => r['Тип'] === 'Задача').length;
+      const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
+      const done = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+      const total = empEvening.length;
+      const pct = total > 0 ? Math.round(done / total * 100) : 0;
+      const color = emp.color;
+      const hasReport = total > 0;
+      const statusClass = !hasReport ? 'warn' : pct >= 80 ? 'good' : pct >= 50 ? 'warn' : 'bad';
+      const statusText = !hasReport ? 'НЕТ ОТЧ.' : pct >= 80 ? 'В НОРМЕ' : pct >= 50 ? 'ЧАСТИЧНО' : 'РИСК';
+
+      html += `
+        <div class="emp-row" onclick="openModal('${emp.name}')">
+          <div>
+            <div class="emp-name">${emp.name}</div>
+            <div class="emp-dept">${emp.dept}</div>
           </div>
-        </div>
-        <div class="pct-label" style="color:${color}">${pct}%</div>
-        <div class="emp-count" style="color:var(--accent2)">${orders}</div>
-        <div style="text-align:center"><span class="badge ${statusClass}">${statusText}</span></div>
-      </div>`;
-  });
-
-  document.getElementById('empTableBody').innerHTML = html;
-}
-
-// ─── DEPT SUMMARY ─────────────────────────────────────────────────────────────
-function renderDepts(log, evening) {
-  const depts = [...new Set(EMPLOYEES.map(e => e.dept))];
-  let html = '';
-
-  depts.forEach(dept => {
-    const empNames = EMPLOYEES.filter(e => e.dept === dept).map(e => e.name);
-    const deptEvening = evening.filter(r => empNames.includes(r['Имя']));
-    const done = deptEvening.filter(r => (r['EveningStatus']||'').toLowerCase().includes('выполнено')).length;
-    const total = deptEvening.length || 1;
-    const pct = deptEvening.length ? Math.round(done / total * 100) : 0;
-    const color = DEPT_COLORS[dept] || '#7a8fa6';
-
-    html += `
-      <div class="dept-row">
-        <div class="dept-name">${dept}</div>
-        <div class="dept-bar"><div class="dept-fill" style="width:${pct}%;background:${color}"></div></div>
-        <div class="dept-pct" style="color:${color}">${pct}%</div>
-      </div>`;
-  });
-
-  document.getElementById('deptBody').innerHTML = html || '<div class="empty">НЕТ ДАННЫХ</div>';
-}
-
-// ─── RISKS ────────────────────────────────────────────────────────────────────
-function renderRisks(log, evening) {
-  const risks = [];
-
-  // Overloaded
-  EMPLOYEES.forEach(emp => {
-    const cnt = log.filter(r => r['Имя'] === emp.name).length;
-    if (cnt >= 6) risks.push({ icon: '🔴', name: emp.name, desc: `Перегружен: ${cnt} задач/поручений` });
-  });
-
-  // Failed tasks
-  EMPLOYEES.forEach(emp => {
-    const empEvening = evening.filter(r => r['Имя'] === emp.name);
-    const failed = empEvening.filter(r => (r['EveningStatus']||'').toLowerCase().includes('не выполнено')).length;
-    if (failed >= 2) risks.push({ icon: '⚠️', name: emp.name, desc: `${failed} невыполненных задачи` });
-  });
-
-  // No reports
-  const { from, to } = getDateRange();
-  if (from === to) {
-    EMPLOYEES.forEach(emp => {
-      const hasReport = evening.some(r => r['Имя'] === emp.name);
-      if (!hasReport) risks.push({ icon: '📭', name: emp.name, desc: 'Нет вечернего отчёта' });
+          <div class="emp-count" style="color:${color}">${tasks}</div>
+          <div>
+            <div class="progress-bar">
+              <div class="progress-fill" style="width:${pct}%;background:${color}"></div>
+            </div>
+          </div>
+          <div class="pct-label" style="color:${color}">${pct}%</div>
+          <div class="emp-count" style="color:var(--accent2)">${orders}</div>
+          <div style="text-align:center"><span class="badge ${statusClass}">${statusText}</span></div>
+        </div>`;
     });
+
+    document.getElementById('empTableBody').innerHTML = html;
   }
-
-  if (risks.length === 0) {
-    document.getElementById('risksBody').innerHTML = '<div class="risk-item"><div class="risk-icon">✅</div><div><div class="risk-name" style="color:var(--accent3)">Всё в порядке</div><div class="risk-desc">Рисков не выявлено</div></div></div>';
-    return;
+    function renderDepts(log, evening) {
+    const depts = [...new Set(EMPLOYEES.map(e => e.dept))];
+    let html = '';
+    depts.forEach(dept => {
+      const empNames = EMPLOYEES.filter(e => e.dept === dept).map(e => e.name);
+      const deptEvening = evening.filter(r => empNames.includes(r['Имя']));
+      const done = deptEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+      const total = deptEvening.length;
+      const pct = total > 0 ? Math.round(done / total * 100) : 0;
+      const color = DEPT_COLORS[dept] || '#7a8fa6';
+      html += `
+        <div class="dept-row">
+          <div class="dept-name">${dept}</div>
+          <div class="dept-bar"><div class="dept-fill" style="width:${pct}%;background:${color}"></div></div>
+          <div class="dept-pct" style="color:${color}">${pct}%</div>
+        </div>`;
+    });
+    document.getElementById('deptBody').innerHTML = html || '<div class="empty">НЕТ ДАННЫХ</div>';
   }
-
-  const html = risks.slice(0, 5).map(r => `
-    <div class="risk-item">
-      <div class="risk-icon">${r.icon}</div>
-      <div>
-        <div class="risk-name">${r.name}</div>
-        <div class="risk-desc">${r.desc}</div>
-      </div>
-    </div>`).join('');
-
-  document.getElementById('risksBody').innerHTML = html;
-}
-
-// ─── TASKS ────────────────────────────────────────────────────────────────────
-function renderTasks(log) {
+    function renderRisks(log, evening) {
+    const risks = [];
+    // Overloaded employees
+    EMPLOYEES.forEach(emp => {
+      const cnt = log.filter(r => r['Имя'] === emp.name).length;
+      if (cnt >= 6) risks.push({ icon: '🔴', name: emp.name, desc: `Перегружен: ${cnt} задач/поручений` });
+    });
+    // Failed tasks
+    EMPLOYEES.forEach(emp => {
+      const empEvening = evening.filter(r => r['Имя'] === emp.name);
+      const failed = empEvening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
+      if (failed >= 2) risks.push({ icon: '⚠️', name: emp.name, desc: `${failed} невыполненных задачи` });
+    });
+    // No reports (only for today view)
+    const { from, to } = getDateRange();
+    if (from === to) {
+      EMPLOYEES.forEach(emp => {
+        const hasReport = evening.some(r => r['Имя'] === emp.name);
+        if (!hasReport) risks.push({ icon: '📭', name: emp.name, desc: 'Нет вечернего отчёта' });
+      });
+    }
+    if (risks.length === 0) {
+      document.getElementById('risksBody').innerHTML = '<div class="risk-item"><div class="risk-icon">✅</div><div><div class="risk-name" style="color:var(--accent3)">Всё в порядке</div><div class="risk-desc">Рисков не выявлено</div></div></div>';
+      return;
+    }
+    const html = risks.slice(0, 5).map(r => `
+      <div class="risk-item">
+        <div class="risk-icon">${r.icon}</div>
+        <div>
+          <div class="risk-name">${r.name}</div>
+          <div class="risk-desc">${r.desc}</div>
+        </div>
+      </div>`).join('');
+    document.getElementById('risksBody').innerHTML = html;
+  }
+  function renderTasks(log) {
   const tasks = log.filter(r => r['Тип'] === 'Задача' || r['Тип'] === 'Тест').slice(-8).reverse();
 
   if (!tasks.length) {
@@ -1131,85 +1140,75 @@ function renderOrders(log) {
 }
 
 // ─── MODAL ────────────────────────────────────────────────────────────────────
-function openModal(name) {
-  const emp = EMPLOYEES.find(e => e.name === name);
-  const { from, to } = getDateRange();
+  function openModal(name) {
+    const emp = EMPLOYEES.find(e => e.name === name);
+    const { from, to } = getDateRange();
+    const empLog = allLogData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
+    const empEvening = allEveningData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
 
-  const empLog = allLogData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
-  const empEvening = allEveningData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
+    const tasks = empLog.filter(r => r['Тип'] === 'Задача').length;
+    const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
+    const done = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+    const pct = empEvening.length ? Math.round(done / empEvening.length * 100) : 0;
 
-  const tasks = empLog.filter(r => r['Тип'] === 'Задача' || r['Тип'] === 'Тест').length;
-  const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
-  const done = empEvening.filter(r => (r['EveningStatus']||'').toLowerCase().includes('выполнено')).length;
-  const pct = empEvening.length ? Math.round(done / empEvening.length * 100) : 0;
+    document.getElementById('modalName').textContent = `${name} · ${emp?.dept || ''}`;
+    document.getElementById('modalStats').innerHTML = `
+      <div class="modal-stat">
+        <div class="modal-stat-val" style="color:${emp?.color || 'var(--accent)'}">${tasks}</div>
+        <div class="modal-stat-label">Задач</div>
+      </div>
+      <div class="modal-stat">
+        <div class="modal-stat-val" style="color:var(--accent2)">${orders}</div>
+        <div class="modal-stat-label">Поручений</div>
+      </div>
+      <div class="modal-stat">
+        <div class="modal-stat-val" style="color:${pct >= 80 ? 'var(--accent3)' : pct >= 50 ? 'var(--warn)' : 'var(--danger)'}">${pct}%</div>
+        <div class="modal-stat-label">Выполнено</div>
+      </div>`;
 
-  document.getElementById('modalName').textContent = `${name} · ${emp?.dept || ''}`;
+    // Timeline
+    const allDates = [...new Set([
+      ...empLog.map(r => r['Дата'] ? r['Дата'].substring(0,10) : ''),
+      ...empEvening.map(r => r['Дата'] ? r['Дата'].substring(0,10) : '')
+    ])].filter(Boolean).sort().reverse();
 
-  document.getElementById('modalStats').innerHTML = `
-    <div class="modal-stat">
-      <div class="modal-stat-val" style="color:${emp?.color || 'var(--accent)'}">${tasks}</div>
-      <div class="modal-stat-label">Задач</div>
-    </div>
-    <div class="modal-stat">
-      <div class="modal-stat-val" style="color:var(--accent2)">${orders}</div>
-      <div class="modal-stat-label">Поручений</div>
-    </div>
-    <div class="modal-stat">
-      <div class="modal-stat-val" style="color:${pct >= 80 ? 'var(--accent3)' : pct >= 50 ? 'var(--warn)' : 'var(--danger)'}">${pct}%</div>
-      <div class="modal-stat-label">Выполнено</div>
-    </div>`;
-
-  // Timeline
-  const allDates = [...new Set([
-    ...empLog.map(r => (r['Дата']||'').substring(0,10)),
-    ...empEvening.map(r => (r['Дата']||'').substring(0,10))
-  ])].filter(Boolean).sort().reverse();
-
-  let timelineHtml = '';
-
-  if (allDates.length === 0) {
-    timelineHtml = '<div class="empty">НЕТ ДАННЫХ ЗА ПЕРИОД</div>';
-  } else {
-    allDates.forEach(date => {
-      const dayLog = empLog.filter(r => (r['Дата']||'').startsWith(date));
-      const dayEvening = empEvening.filter(r => (r['Дата']||'').startsWith(date));
-
-      const dayDone = dayEvening.filter(r => (r['EveningStatus']||'').toLowerCase().includes('выполнено')).length;
-      const dayFailed = dayEvening.filter(r => (r['EveningStatus']||'').toLowerCase().includes('не выполнено')).length;
-
-      const cls = dayFailed > 0 ? 'partial' : dayDone > 0 ? 'done' : '';
-
-      timelineHtml += `<div class="day-entry ${cls}">
-        <div class="day-date">${date}</div>`;
-
-      dayLog.forEach(t => {
-        timelineHtml += `<div class="day-task">
-          <span class="badge ${t['Тип']==='Поручение'?'warn':'dept'}" style="margin-right:6px;font-size:9px;">${t['Тип']||'Задача'}</span>
-          ${(t['ТекстЗадачи']||'').substring(0,120)}
-        </div>`;
+    let timelineHtml = '';
+    if (allDates.length === 0) {
+      timelineHtml = '<div class="empty">НЕТ ДАННЫХ ЗА ПЕРИОД</div>';
+    } else {
+      allDates.forEach(date => {
+        const dayLog = empLog.filter(r => r['Дата'] && r['Дата'].startsWith(date));
+        const dayEvening = empEvening.filter(r => r['Дата'] && r['Дата'].startsWith(date));
+        const dayDone = dayEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+        const dayFailed = dayEvening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
+        const cls = dayFailed > 0 ? 'partial' : dayDone > 0 ? 'done' : '';
+        timelineHtml += `<div class="day-entry ${cls}"><div class="day-date">${date}</div>`;
+        dayLog.forEach(t => {
+          const taskType = t['Тип'] || 'Задача';
+          timelineHtml += `<div class="day-task">
+            <span class="badge ${taskType==='Поручение'?'warn':'dept'}" style="margin-right:6px;font-size:9px;">${taskType}</span>
+            ${(t['ТекстЗадачи']||'').substring(0,120)}
+          </div>`;
+        });
+        dayEvening.forEach(e => {
+          const s = e['EveningStatus'] || '';
+          const st = getStatus(s);
+          const cls2 = st === 'done' ? 'good' : st === 'failed' ? 'bad' : 'warn';
+          timelineHtml += `<div style="margin-top:6px;display:flex;align-items:flex-start;gap:8px;">
+            <span class="badge ${cls2}" style="font-size:9px;margin-top:2px;flex-shrink:0;">${s||'ОТЧЁТ'}</span>
+            <span style="font-size:12px;color:var(--text2)">${(e['ТекстОтчёта']||'').substring(0,100)}</span>
+          </div>`;
+          if (e['ResultLink'] && e['ResultLink'] !== 'нематериальный результат') {
+            timelineHtml += `<a class="day-link" href="${e['ResultLink']}" target="_blank">↗ Открыть результат</a>`;
+          }
+        });
+        timelineHtml += '</div>';
       });
-
-      dayEvening.forEach(e => {
-        const s = e['EveningStatus'] || '';
-        const cls2 = s.toLowerCase().includes('выполнено') && !s.toLowerCase().includes('не') ? 'good' : s.toLowerCase().includes('не') ? 'bad' : 'warn';
-        timelineHtml += `<div style="margin-top:6px;display:flex;align-items:flex-start;gap:8px;">
-          <span class="badge ${cls2}" style="font-size:9px;margin-top:2px;flex-shrink:0;">${s||'ОТЧЁТ'}</span>
-          <span style="font-size:12px;color:var(--text2)">${(e['ТекстОтчёта']||'').substring(0,100)}</span>
-        </div>`;
-        if (e['ResultLink'] && e['ResultLink'] !== 'нематериальный результат') {
-          timelineHtml += `<a class="day-link" href="${e['ResultLink']}" target="_blank">↗ Открыть результат</a>`;
-        }
-      });
-
-      timelineHtml += '</div>';
-    });
+    }
+    document.getElementById('modalTimeline').innerHTML = timelineHtml;
+    document.getElementById('modal').classList.add('open');
   }
-
-  document.getElementById('modalTimeline').innerHTML = timelineHtml;
-  document.getElementById('modal').classList.add('open');
-}
-
-function closeModal(e) {
+  function closeModal(e) {
   if (e.target === document.getElementById('modal')) {
     document.getElementById('modal').classList.remove('open');
   }
