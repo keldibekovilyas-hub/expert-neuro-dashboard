@@ -821,6 +821,7 @@ const DEPT_COLORS = {
 // ─── STATE ────────────────────────────────────────────────────────────────────
 let allLogData = [];
 let allEveningData = [];
+  let allTargetsData = []; // Данные из листа Targets
 let currentPeriod = 'today';
   let typeFilter = 'all'; // 'all' | 'Задача' | 'Поручение'
 let dateFrom = null, dateTo = null;
@@ -908,21 +909,24 @@ function inRange(dateStr, from, to) {
     }
   }
   async function loadData() {
-  document.getElementById('empTableBody').innerHTML = '<div class="loading"><div class="spinner"></div>ЗАГРУЗКА...</div>';
-
-  const [logRows, eveningRows] = await Promise.all([
-    fetchSheet('Log'),
-    fetchSheet('Evening Log')
-  ]);
-
-  allLogData = logRows;
-  allEveningData = eveningRows;
-
-  applyFilters();
-  document.getElementById('timestamp').textContent = 'Последнее обновление: ' + new Date().toLocaleTimeString('ru-RU');
-}
-
-// ─── APPLY FILTERS & RENDER ───────────────────────────────────────────────────
+    document.getElementById('empTableBody').innerHTML = '<div class="loading"><div class="spinner"></div>ЗАГРУЗКА...</div>';
+    const [logRows, eveningRows, targetsRows] = await Promise.all([
+      fetchSheet('Log'),
+      fetchSheet('Evening Log'),
+      fetchSheet('Targets')
+    ]);
+    allLogData     = logRows;
+    allEveningData = eveningRows;
+    allTargetsData = targetsRows.map(r => ({
+      dept:    r['Отдел']   || '',
+      metric:  r['Метрика'] || '',
+      target:  parseFloat(r['Цель']) || 0,
+      period:  r['Период']  || ''
+    }));
+    applyFilters();
+    document.getElementById('timestamp').textContent = 'Последнее обновление: ' + new Date().toLocaleTimeString('ru-RU');
+  }
+  // ─── APPLY FILTERS & RENDER ───────────────────────────────────────────────────
 function applyFilters() {
     const { from, to } = getDateRange();
     const empF  = document.getElementById('empFilter').value;
@@ -964,32 +968,54 @@ function applyFilters() {
     return 'other';
   }
 
+  // Получить цель из Targets по отделу, метрике и текущему периоду
+  function getTarget(dept, metric) {
+    const periodMap = { today: 'День', week: 'Неделя', month: 'Месяц', custom: 'Месяц' };
+    const periodLabel = periodMap[currentPeriod] || 'День';
+    const row = allTargetsData.find(r =>
+      r.dept === dept && r.metric === metric && r.period === periodLabel
+    );
+    return row ? row.target : null;
+  }
+
+  // Получить цель для всей команды (среднее по отделам)
+  function getTeamTarget(metric) {
+    const periodMap = { today: 'День', week: 'Неделя', month: 'Месяц', custom: 'Месяц' };
+    const periodLabel = periodMap[currentPeriod] || 'День';
+    const rows = allTargetsData.filter(r => r.metric === metric && r.period === periodLabel);
+    if (!rows.length) return null;
+    return Math.round(rows.reduce((s, r) => s + r.target, 0) / rows.length);
+  }
+
   function renderStats(log, evening) {
-    const tasks = log.filter(r => r['Тип'] === 'Задача');
+    const tasks  = log.filter(r => r['Тип'] === 'Задача');
     const orders = log.filter(r => r['Тип'] === 'Поручение');
-    const ordersTotal = orders.length;
-    const ordersDone = evening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
 
-    const done = evening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
-    const failed = evening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
+    // Выполнено / Не выполнено / В процессе — из Evening Log
+    const done       = evening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+    const failed     = evening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
     const inProgress = evening.filter(r => getStatus(r['EveningStatus']) === 'progress').length;
-    const withReport = evening.length;
-    const pct = (done + failed) > 0 ? Math.round(done / (done + failed + inProgress) * 100) : 0;
 
-    // Count tasks and orders from Log sheet
-    const taskCount = tasks.length;
-    const orderCount = orders.length;
+    // % = выполнено / всего назначено задач (из Log), а не от отчётов
+    const totalAssigned = tasks.length + orders.length;
+    const pct = totalAssigned > 0 ? Math.round(done / totalAssigned * 100) : 0;
+
+    // Цель % по команде (среднее)
+    const targetPct = getTeamTarget('Выполнение %');
+    const pctOk = targetPct !== null ? pct >= targetPct : pct >= 80;
 
     document.getElementById('statDone').textContent = done;
-    document.getElementById('statDoneSub').textContent = `из ${withReport} с отчётом`;
+    document.getElementById('statDoneSub').textContent = `из ${totalAssigned} назначено`;
     document.getElementById('statFailed').textContent = failed;
     document.getElementById('statFailedSub').textContent = 'задач не выполнено';
     document.getElementById('statPct').textContent = pct + '%';
-    document.getElementById('statPctSub').textContent = pct >= 80 ? '✓ Выше нормы' : pct >= 60 ? '~ В норме' : '✗ Ниже нормы';
-    document.getElementById('statOrders').textContent = ordersDone;
-    document.getElementById('statOrdersSub').textContent = `из ${orderCount} поставленных`;
+    document.getElementById('statPctSub').textContent =
+      (targetPct !== null ? `цель: ${targetPct}% · ` : '') +
+      (pctOk ? '✓ Выполнено' : '✗ Ниже нормы');
+    document.getElementById('statOrders').textContent = done;
+    document.getElementById('statOrdersSub').textContent = `из ${orders.length} поручений`;
   }
-    function renderEmployeeTable(log, evening, empF, deptF) {
+  function renderEmployeeTable(log, evening, empF, deptF) {
     let emps = EMPLOYEES;
     if (empF !== 'all') emps = emps.filter(e => e.name === empF);
     if (deptF !== 'all') emps = emps.filter(e => e.dept === deptF);
@@ -999,23 +1025,21 @@ function applyFilters() {
       return;
     }
 
-    // Заголовки и сетка зависят от выбранного типа
     const showTasks  = typeFilter === 'all' || typeFilter === 'Задача';
     const showOrders = typeFilter === 'all' || typeFilter === 'Поручение';
 
-    // grid: имя | [задачи] | прогресс | % | [поручения] | статус
-    const cols = ['160px'];
-    if (showTasks)  cols.push('80px');
-    if (showOrders) cols.push('80px');
-    cols.push('1fr', '70px', '100px');
+    const cols = ['150px'];
+    if (showTasks)  cols.push('90px');
+    if (showOrders) cols.push('90px');
+    cols.push('1fr', '100px', '110px');
     const gridCols = cols.join(' ');
 
     let html = `<div class="emp-row header-row" style="grid-template-columns:${gridCols}">
         <div class="col-label">Сотрудник</div>
         ${showTasks  ? '<div class="col-label" style="text-align:center">Задачи</div>' : ''}
         ${showOrders ? '<div class="col-label" style="text-align:center">Поручения</div>' : ''}
-        <div class="col-label">Прогресс</div>
-        <div class="col-label" style="text-align:right">%</div>
+        <div class="col-label">Прогресс → Цель</div>
+        <div class="col-label" style="text-align:right">Факт / Цель %</div>
         <div class="col-label" style="text-align:center">Статус</div>
       </div>`;
 
@@ -1025,26 +1049,44 @@ function applyFilters() {
       const tasks  = empLog.filter(r => r['Тип'] === 'Задача').length;
       const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
       const done   = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
-      const total  = empEvening.length;
-      const pct    = total > 0 ? Math.round(done / total * 100) : 0;
-      const color  = emp.color;
-      const hasReport   = total > 0;
-      const statusClass = !hasReport ? 'warn' : pct >= 80 ? 'good' : pct >= 50 ? 'warn' : 'bad';
-      const statusText  = !hasReport ? 'НЕТ ОТЧ.' : pct >= 80 ? 'В НОРМЕ' : pct >= 50 ? 'ЧАСТИЧНО' : 'РИСК';
+
+      // % = выполнено / всего назначено (задачи + поручения)
+      const totalAssigned = tasks + orders;
+      const pct = totalAssigned > 0 ? Math.round(done / totalAssigned * 100) : 0;
+
+      // Цель % для отдела
+      const targetPct  = getTarget(emp.dept, 'Выполнение %') || 80;
+      // Цель задач в день для отдела
+      const targetTasks = getTarget(emp.dept, 'Задач в день');
+
+      const color = emp.color;
+      const pctOk = pct >= targetPct;
+
+      // Прогресс-бар: заполнение = pct, метка цели на targetPct
+      const barFill   = Math.min(pct, 100);
+      const targetMark = Math.min(targetPct, 100);
+
+      // Статус
+      const hasReport   = empEvening.length > 0;
+      const statusClass = !hasReport ? 'warn' : pctOk ? 'good' : pct >= targetPct * 0.6 ? 'warn' : 'bad';
+      const statusText  = !hasReport ? 'НЕТ ОТЧ.' : pctOk ? 'В НОРМЕ' : pct >= targetPct * 0.6 ? 'ЧАСТИЧНО' : 'РИСК';
 
       html += `<div class="emp-row" style="grid-template-columns:${gridCols}" onclick="openModal('${emp.name}')">
           <div>
             <div class="emp-name">${emp.name}</div>
             <div class="emp-dept">${emp.dept}</div>
           </div>
-          ${showTasks  ? `<div class="emp-count" style="color:${color}">${tasks}</div>` : ''}
+          ${showTasks  ? `<div class="emp-count" style="color:${color}">${tasks}${targetTasks ? `<span style="font-size:9px;color:var(--text3);font-weight:400"> /${targetTasks}</span>` : ''}</div>` : ''}
           ${showOrders ? `<div class="emp-count" style="color:var(--accent2)">${orders}</div>` : ''}
-          <div>
-            <div class="progress-bar">
-              <div class="progress-fill" style="width:${pct}%;background:${color}"></div>
+          <div style="position:relative">
+            <div class="progress-bar" style="position:relative">
+              <div class="progress-fill" style="width:${barFill}%;background:${pctOk ? color : 'var(--danger)'}"></div>
+              <div style="position:absolute;top:-3px;bottom:-3px;left:${targetMark}%;width:2px;background:rgba(255,255,255,0.25);border-radius:1px" title="Цель: ${targetPct}%"></div>
             </div>
           </div>
-          <div class="pct-label" style="color:${color}">${pct}%</div>
+          <div class="pct-label" style="color:${pctOk ? color : 'var(--danger)'}">
+            ${pct}%<span style="font-size:9px;color:var(--text3);font-weight:400"> /${targetPct}%</span>
+          </div>
           <div style="text-align:center"><span class="badge ${statusClass}">${statusText}</span></div>
         </div>`;
     });
@@ -1055,47 +1097,79 @@ function applyFilters() {
     const depts = [...new Set(EMPLOYEES.map(e => e.dept))];
     let html = '';
     depts.forEach(dept => {
-      const empNames = EMPLOYEES.filter(e => e.dept === dept).map(e => e.name);
+      const empNames   = EMPLOYEES.filter(e => e.dept === dept).map(e => e.name);
+      const deptLog    = log.filter(r => empNames.includes(r['Имя']));
       const deptEvening = evening.filter(r => empNames.includes(r['Имя']));
-      const done = deptEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
-      const total = deptEvening.length;
-      const pct = total > 0 ? Math.round(done / total * 100) : 0;
-      const color = DEPT_COLORS[dept] || '#7a8fa6';
-      html += `
-        <div class="dept-row">
+
+      const done  = deptEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+      const total = deptLog.filter(r => r['Тип'] === 'Задача' || r['Тип'] === 'Поручение').length;
+      const pct   = total > 0 ? Math.round(done / total * 100) : 0;
+
+      // Цель % из Targets
+      const targetPct = getTarget(dept, 'Выполнение %');
+      const pctOk     = targetPct !== null ? pct >= targetPct : pct >= 80;
+      const color     = DEPT_COLORS[dept] || '#7a8fa6';
+      const barColor  = pctOk ? color : 'var(--danger)';
+      const targetMark = targetPct !== null ? Math.min(targetPct, 100) : null;
+
+      html += `<div class="dept-row">
           <div class="dept-name">${dept}</div>
-          <div class="dept-bar"><div class="dept-fill" style="width:${pct}%;background:${color}"></div></div>
-          <div class="dept-pct" style="color:${color}">${pct}%</div>
+          <div class="dept-bar" style="position:relative">
+            <div class="dept-fill" style="width:${Math.min(pct,100)}%;background:${barColor}"></div>
+            ${targetMark !== null ? `<div style="position:absolute;top:0;bottom:0;left:${targetMark}%;width:2px;background:rgba(255,255,255,0.2)" title="Цель: ${targetPct}%"></div>` : ''}
+          </div>
+          <div class="dept-pct" style="color:${barColor}">
+            ${pct}%${targetPct !== null ? `<span style="font-size:9px;color:var(--text3)"> /${targetPct}</span>` : ''}
+          </div>
         </div>`;
     });
     document.getElementById('deptBody').innerHTML = html || '<div class="empty">НЕТ ДАННЫХ</div>';
   }
-    function renderRisks(log, evening) {
+  function renderRisks(log, evening) {
     const risks = [];
-    // Overloaded employees
+
+    // Перегруженные
     EMPLOYEES.forEach(emp => {
       const cnt = log.filter(r => r['Имя'] === emp.name).length;
       if (cnt >= 6) risks.push({ icon: '🔴', name: emp.name, desc: `Перегружен: ${cnt} задач/поручений` });
     });
-    // Failed tasks
+
+    // Невыполненные задачи
     EMPLOYEES.forEach(emp => {
-      const empEvening = evening.filter(r => r['Имя'] === emp.name);
-      const failed = empEvening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
+      const ev     = evening.filter(r => r['Имя'] === emp.name);
+      const failed = ev.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
       if (failed >= 2) risks.push({ icon: '⚠️', name: emp.name, desc: `${failed} невыполненных задачи` });
     });
-    // No reports (only for today view)
+
+    // Ниже целевого %
+    EMPLOYEES.forEach(emp => {
+      const empLog     = log.filter(r => r['Имя'] === emp.name);
+      const empEvening = evening.filter(r => r['Имя'] === emp.name);
+      if (!empEvening.length) return;
+      const done  = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+      const total = empLog.length;
+      const pct   = total > 0 ? Math.round(done / total * 100) : 0;
+      const tgt   = getTarget(emp.dept, 'Выполнение %') || 80;
+      if (pct < tgt && empEvening.length > 0) {
+        risks.push({ icon: '📉', name: emp.name, desc: `Выполнение ${pct}% (цель ${tgt}%)` });
+      }
+    });
+
+    // Нет отчёта (только "Сегодня")
     const { from, to } = getDateRange();
     if (from === to) {
       EMPLOYEES.forEach(emp => {
-        const hasReport = evening.some(r => r['Имя'] === emp.name);
-        if (!hasReport) risks.push({ icon: '📭', name: emp.name, desc: 'Нет вечернего отчёта' });
+        if (!evening.some(r => r['Имя'] === emp.name)) {
+          risks.push({ icon: '📭', name: emp.name, desc: 'Нет вечернего отчёта' });
+        }
       });
     }
+
     if (risks.length === 0) {
       document.getElementById('risksBody').innerHTML = '<div class="risk-item"><div class="risk-icon">✅</div><div><div class="risk-name" style="color:var(--accent3)">Всё в порядке</div><div class="risk-desc">Рисков не выявлено</div></div></div>';
       return;
     }
-    const html = risks.slice(0, 5).map(r => `
+    const html = risks.slice(0, 6).map(r => `
       <div class="risk-item">
         <div class="risk-icon">${r.icon}</div>
         <div>
@@ -1161,27 +1235,33 @@ function renderOrders(log) {
   function openModal(name) {
     const emp = EMPLOYEES.find(e => e.name === name);
     const { from, to } = getDateRange();
-    const empLog = allLogData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
+    const empLog     = allLogData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
     const empEvening = allEveningData.filter(r => r['Имя'] === name && inRange(r['Дата'], from, to));
 
-    const tasks = empLog.filter(r => r['Тип'] === 'Задача').length;
+    const tasks  = empLog.filter(r => r['Тип'] === 'Задача').length;
     const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
-    const done = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
-    const pct = empEvening.length ? Math.round(done / empEvening.length * 100) : 0;
+    const done   = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+    const total  = tasks + orders;
+    const pct    = total > 0 ? Math.round(done / total * 100) : 0;
+
+    // Цели из Targets
+    const targetPct   = getTarget(emp?.dept || '', 'Выполнение %') || 80;
+    const targetTasks = getTarget(emp?.dept || '', 'Задач в день');
+    const pctColor    = pct >= targetPct ? 'var(--accent3)' : pct >= targetPct * 0.6 ? 'var(--warn)' : 'var(--danger)';
 
     document.getElementById('modalName').textContent = `${name} · ${emp?.dept || ''}`;
     document.getElementById('modalStats').innerHTML = `
       <div class="modal-stat">
         <div class="modal-stat-val" style="color:${emp?.color || 'var(--accent)'}">${tasks}</div>
-        <div class="modal-stat-label">Задач</div>
+        <div class="modal-stat-label">Задач${targetTasks ? ' (цель ' + targetTasks + ')' : ''}</div>
       </div>
       <div class="modal-stat">
         <div class="modal-stat-val" style="color:var(--accent2)">${orders}</div>
         <div class="modal-stat-label">Поручений</div>
       </div>
       <div class="modal-stat">
-        <div class="modal-stat-val" style="color:${pct >= 80 ? 'var(--accent3)' : pct >= 50 ? 'var(--warn)' : 'var(--danger)'}">${pct}%</div>
-        <div class="modal-stat-label">Выполнено</div>
+        <div class="modal-stat-val" style="color:${pctColor}">${pct}%</div>
+        <div class="modal-stat-label">Выполнено (цель ${targetPct}%)</div>
       </div>`;
 
     // Timeline
@@ -1195,10 +1275,10 @@ function renderOrders(log) {
       timelineHtml = '<div class="empty">НЕТ ДАННЫХ ЗА ПЕРИОД</div>';
     } else {
       allDates.forEach(date => {
-        const dayLog = empLog.filter(r => r['Дата'] && r['Дата'].startsWith(date));
+        const dayLog     = empLog.filter(r => r['Дата'] && r['Дата'].startsWith(date));
         const dayEvening = empEvening.filter(r => r['Дата'] && r['Дата'].startsWith(date));
-        const dayDone = dayEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
-        const dayFailed = dayEvening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
+        const dayDone    = dayEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+        const dayFailed  = dayEvening.filter(r => getStatus(r['EveningStatus']) === 'failed').length;
         const cls = dayFailed > 0 ? 'partial' : dayDone > 0 ? 'done' : '';
         timelineHtml += `<div class="day-entry ${cls}"><div class="day-date">${date}</div>`;
         dayLog.forEach(t => {
@@ -1209,14 +1289,14 @@ function renderOrders(log) {
           </div>`;
         });
         dayEvening.forEach(e => {
-          const s = e['EveningStatus'] || '';
-          const st = getStatus(s);
+          const s   = e['EveningStatus'] || '';
+          const st  = getStatus(s);
           const cls2 = st === 'done' ? 'good' : st === 'failed' ? 'bad' : 'warn';
           timelineHtml += `<div style="margin-top:6px;display:flex;align-items:flex-start;gap:8px;">
             <span class="badge ${cls2}" style="font-size:9px;margin-top:2px;flex-shrink:0;">${s||'ОТЧЁТ'}</span>
-            <span style="font-size:12px;color:var(--text2)">${(e['ТекстОтчёта']||'').substring(0,100)}</span>
+            <span style="font-size:12px;color:var(--text2)">${(e['ТекстОтчёта']||'').substring(0,120)}</span>
           </div>`;
-          if (e['ResultLink'] && e['ResultLink'] !== 'нематериальный результат') {
+          if (e['ResultLink'] && e['ResultLink'] !== 'нематериальный результат' && e['ResultLink'] !== '') {
             timelineHtml += `<a class="day-link" href="${e['ResultLink']}" target="_blank">↗ Открыть результат</a>`;
           }
         });
