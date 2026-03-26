@@ -680,7 +680,15 @@
       </select>
     </div>
 
-    <button class="btn" onclick="loadData()">↻ Обновить</button>
+    <div class="control-group">
+        <span class="control-label">Тип</span>
+        <select id="typeFilter" onchange="applyFilters()">
+          <option value="all">Все</option>
+          <option value="Задача">Задачи</option>
+          <option value="Поручение">Поручения</option>
+        </select>
+      </div>
+      <button class="btn" onclick="loadData()">↻ Обновить</button>
   </div>
 
   <!-- STATS ROW -->
@@ -814,6 +822,7 @@ const DEPT_COLORS = {
 let allLogData = [];
 let allEveningData = [];
 let currentPeriod = 'today';
+  let typeFilter = 'all'; // 'all' | 'Задача' | 'Поручение'
 let dateFrom = null, dateTo = null;
 
 // ─── PERIOD ───────────────────────────────────────────────────────────────────
@@ -915,33 +924,37 @@ function inRange(dateStr, from, to) {
 
 // ─── APPLY FILTERS & RENDER ───────────────────────────────────────────────────
 function applyFilters() {
-  const { from, to } = getDateRange();
-  const empF = document.getElementById('empFilter').value;
-  const deptF = document.getElementById('deptFilter').value;
+    const { from, to } = getDateRange();
+    const empF  = document.getElementById('empFilter').value;
+    const deptF = document.getElementById('deptFilter').value;
+    typeFilter  = document.getElementById('typeFilter').value;
 
-  let logFiltered = allLogData.filter(r => inRange(r['Дата'], from, to));
-  let eveningFiltered = allEveningData.filter(r => inRange(r['Дата'], from, to));
+    let logFiltered     = allLogData.filter(r => inRange(r['Дата'], from, to));
+    let eveningFiltered = allEveningData.filter(r => inRange(r['Дата'], from, to));
 
-  if (empF !== 'all') {
-    logFiltered = logFiltered.filter(r => r['Имя'] === empF);
-    eveningFiltered = eveningFiltered.filter(r => r['Имя'] === empF);
+    if (empF !== 'all') {
+      logFiltered     = logFiltered.filter(r => r['Имя'] === empF);
+      eveningFiltered = eveningFiltered.filter(r => r['Имя'] === empF);
+    }
+    if (deptF !== 'all') {
+      const empNames = EMPLOYEES.filter(e => e.dept === deptF).map(e => e.name);
+      logFiltered     = logFiltered.filter(r => empNames.includes(r['Имя']));
+      eveningFiltered = eveningFiltered.filter(r => empNames.includes(r['Имя']));
+    }
+    // Фильтр по типу применяется к Log для задач/поручений
+    // Evening Log всегда полный (для корректного подсчёта выполнения)
+    const logForType = typeFilter !== 'all'
+      ? logFiltered.filter(r => r['Тип'] === typeFilter)
+      : logFiltered;
+
+    renderStats(logFiltered, eveningFiltered);
+    renderEmployeeTable(logForType, eveningFiltered, empF, deptF);
+    renderDepts(logFiltered, eveningFiltered);
+    renderRisks(logFiltered, eveningFiltered);
+    renderTasks(logForType);
+    renderOrders(logForType);
   }
-
-  if (deptF !== 'all') {
-    const empNames = EMPLOYEES.filter(e => e.dept === deptF).map(e => e.name);
-    logFiltered = logFiltered.filter(r => empNames.includes(r['Имя']));
-    eveningFiltered = eveningFiltered.filter(r => empNames.includes(r['Имя']));
-  }
-
-  renderStats(logFiltered, eveningFiltered);
-  renderEmployeeTable(logFiltered, eveningFiltered, empF, deptF);
-  renderDepts(logFiltered, eveningFiltered);
-  renderRisks(logFiltered, eveningFiltered);
-  renderTasks(logFiltered);
-  renderOrders(logFiltered);
-}
-
-// ─── STATS ────────────────────────────────────────────────────────────────────
+  // ─── STATS ────────────────────────────────────────────────────────────────────
   // ─── STATS ──────────────────────────────────────────────────────────────────────
   function getStatus(s) {
     const lower = (s || '').toLowerCase();
@@ -986,50 +999,59 @@ function applyFilters() {
       return;
     }
 
-    let html = `
-      <div class="emp-row header-row">
+    // Заголовки и сетка зависят от выбранного типа
+    const showTasks  = typeFilter === 'all' || typeFilter === 'Задача';
+    const showOrders = typeFilter === 'all' || typeFilter === 'Поручение';
+
+    // grid: имя | [задачи] | прогресс | % | [поручения] | статус
+    const cols = ['160px'];
+    if (showTasks)  cols.push('80px');
+    if (showOrders) cols.push('80px');
+    cols.push('1fr', '70px', '100px');
+    const gridCols = cols.join(' ');
+
+    let html = `<div class="emp-row header-row" style="grid-template-columns:${gridCols}">
         <div class="col-label">Сотрудник</div>
-        <div class="col-label" style="text-align:center">Задачи</div>
+        ${showTasks  ? '<div class="col-label" style="text-align:center">Задачи</div>' : ''}
+        ${showOrders ? '<div class="col-label" style="text-align:center">Поручения</div>' : ''}
         <div class="col-label">Прогресс</div>
         <div class="col-label" style="text-align:right">%</div>
-        <div class="col-label" style="text-align:center">Поручения</div>
         <div class="col-label" style="text-align:center">Статус</div>
       </div>`;
 
     emps.forEach(emp => {
-      const empLog = log.filter(r => r['Имя'] === emp.name);
+      const empLog     = log.filter(r => r['Имя'] === emp.name);
       const empEvening = evening.filter(r => r['Имя'] === emp.name);
-      const tasks = empLog.filter(r => r['Тип'] === 'Задача').length;
+      const tasks  = empLog.filter(r => r['Тип'] === 'Задача').length;
       const orders = empLog.filter(r => r['Тип'] === 'Поручение').length;
-      const done = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
-      const total = empEvening.length;
-      const pct = total > 0 ? Math.round(done / total * 100) : 0;
-      const color = emp.color;
-      const hasReport = total > 0;
+      const done   = empEvening.filter(r => getStatus(r['EveningStatus']) === 'done').length;
+      const total  = empEvening.length;
+      const pct    = total > 0 ? Math.round(done / total * 100) : 0;
+      const color  = emp.color;
+      const hasReport   = total > 0;
       const statusClass = !hasReport ? 'warn' : pct >= 80 ? 'good' : pct >= 50 ? 'warn' : 'bad';
-      const statusText = !hasReport ? 'НЕТ ОТЧ.' : pct >= 80 ? 'В НОРМЕ' : pct >= 50 ? 'ЧАСТИЧНО' : 'РИСК';
+      const statusText  = !hasReport ? 'НЕТ ОТЧ.' : pct >= 80 ? 'В НОРМЕ' : pct >= 50 ? 'ЧАСТИЧНО' : 'РИСК';
 
-      html += `
-        <div class="emp-row" onclick="openModal('${emp.name}')">
+      html += `<div class="emp-row" style="grid-template-columns:${gridCols}" onclick="openModal('${emp.name}')">
           <div>
             <div class="emp-name">${emp.name}</div>
             <div class="emp-dept">${emp.dept}</div>
           </div>
-          <div class="emp-count" style="color:${color}">${tasks}</div>
+          ${showTasks  ? `<div class="emp-count" style="color:${color}">${tasks}</div>` : ''}
+          ${showOrders ? `<div class="emp-count" style="color:var(--accent2)">${orders}</div>` : ''}
           <div>
             <div class="progress-bar">
               <div class="progress-fill" style="width:${pct}%;background:${color}"></div>
             </div>
           </div>
           <div class="pct-label" style="color:${color}">${pct}%</div>
-          <div class="emp-count" style="color:var(--accent2)">${orders}</div>
           <div style="text-align:center"><span class="badge ${statusClass}">${statusText}</span></div>
         </div>`;
     });
 
     document.getElementById('empTableBody').innerHTML = html;
   }
-    function renderDepts(log, evening) {
+  function renderDepts(log, evening) {
     const depts = [...new Set(EMPLOYEES.map(e => e.dept))];
     let html = '';
     depts.forEach(dept => {
@@ -1084,62 +1106,58 @@ function applyFilters() {
     document.getElementById('risksBody').innerHTML = html;
   }
   function renderTasks(log) {
-  const tasks = log.filter(r => r['Тип'] === 'Задача' || r['Тип'] === 'Тест').slice(-8).reverse();
-
-  if (!tasks.length) {
-    document.getElementById('tasksBody').innerHTML = '<div class="empty">НЕТ ЗАДАЧ В ВЫБРАННОМ ПЕРИОДЕ</div>';
-    return;
-  }
-
-  const html = tasks.map(t => {
-    const statusClass = t['Статус'] === 'Согласовано' ? 'done' : 'pending';
-    const dept = EMPLOYEES.find(e => e.name === t['Имя'])?.dept || '';
-    return `
-      <div class="task-item">
-        <div class="task-dot ${statusClass}"></div>
-        <div>
-          <div class="task-text">${(t['ТекстЗадачи'] || '').substring(0, 80)}${(t['ТекстЗадачи']||'').length > 80 ? '...' : ''}</div>
-          <div class="task-meta">
-            <span>${t['Имя'] || ''}</span>
-            <span class="badge dept" style="font-size:9px;padding:2px 6px;">${dept}</span>
-            <span>${(t['Дата']||'').substring(0,10)}</span>
+    const tasks = log.filter(r => r['Тип'] === 'Задача').slice(-8).reverse();
+    if (!tasks.length) {
+      const msg = typeFilter === 'Поручение'
+        ? 'ПОКАЗАНЫ ТОЛЬКО ПОРУЧЕНИЯ'
+        : 'НЕТ ЗАДАЧ В ВЫБРАННОМ ПЕРИОДЕ';
+      document.getElementById('tasksBody').innerHTML = `<div class="empty">${msg}</div>`;
+      return;
+    }
+    const html = tasks.map(t => {
+      const dept = EMPLOYEES.find(e => e.name === t['Имя'])?.dept || '';
+      return `<div class="task-item">
+          <div class="task-dot pending"></div>
+          <div>
+            <div class="task-text">${(t['ТекстЗадачи'] || '').substring(0, 80)}${(t['ТекстЗадачи']||'').length > 80 ? '...' : ''}</div>
+            <div class="task-meta">
+              <span>${t['Имя'] || ''}</span>
+              <span class="badge dept" style="font-size:9px;padding:2px 6px;">${dept}</span>
+              <span>${(t['Дата']||'').substring(0,10)}</span>
+              ${t['Статус'] ? `<span class="badge ${t['Статус']==='Согласовано'?'good':'warn'}" style="font-size:9px;padding:2px 6px;">${t['Статус']}</span>` : ''}
+            </div>
           </div>
-        </div>
-      </div>`;
-  }).join('');
-
-  document.getElementById('tasksBody').innerHTML = html;
-}
-
-// ─── ORDERS ───────────────────────────────────────────────────────────────────
+        </div>`;
+    }).join('');
+    document.getElementById('tasksBody').innerHTML = html;
+  }
+  // ─── ORDERS ───────────────────────────────────────────────────────────────────
 function renderOrders(log) {
-  const orders = log.filter(r => r['Тип'] === 'Поручение').slice(-8).reverse();
-
-  if (!orders.length) {
-    document.getElementById('ordersBody').innerHTML = '<div class="empty">НЕТ ПОРУЧЕНИЙ В ВЫБРАННОМ ПЕРИОДЕ</div>';
-    return;
-  }
-
-  const html = orders.map(o => {
-    const statusClass = o['Статус'] === 'Принято' ? 'done' : 'pending';
-    return `
-      <div class="task-item">
-        <div class="task-dot ${statusClass}"></div>
-        <div>
-          <div class="task-text">${(o['ТекстЗадачи'] || '').substring(0, 80)}${(o['ТекстЗадачи']||'').length > 80 ? '...' : ''}</div>
-          <div class="task-meta">
-            <span>→ ${o['Имя'] || ''}</span>
-            <span>от ${o['AssignedBy'] || '—'}</span>
-            <span class="badge ${statusClass === 'done' ? 'good' : 'warn'}" style="font-size:9px;padding:2px 6px;">${o['Статус'] || 'НОВОЕ'}</span>
+    const orders = log.filter(r => r['Тип'] === 'Поручение').slice(-8).reverse();
+    if (!orders.length) {
+      const msg = typeFilter === 'Задача'
+        ? 'ПОКАЗАНЫ ТОЛЬКО ЗАДАЧИ'
+        : 'НЕТ ПОРУЧЕНИЙ В ВЫБРАННОМ ПЕРИОДЕ';
+      document.getElementById('ordersBody').innerHTML = `<div class="empty">${msg}</div>`;
+      return;
+    }
+    const html = orders.map(o => {
+      const statusClass = o['Статус'] === 'Принято' || o['Статус'] === 'Согласовано' ? 'done' : 'pending';
+      return `<div class="task-item">
+          <div class="task-dot ${statusClass}"></div>
+          <div>
+            <div class="task-text">${(o['ТекстЗадачи'] || '').substring(0, 80)}${(o['ТекстЗадачи']||'').length > 80 ? '...' : ''}</div>
+            <div class="task-meta">
+              <span>→ ${o['Имя'] || ''}</span>
+              <span>от ${o['AssignedBy'] || '—'}</span>
+              <span class="badge ${statusClass === 'done' ? 'good' : 'warn'}" style="font-size:9px;padding:2px 6px;">${o['Статус'] || 'НОВОЕ'}</span>
+            </div>
           </div>
-        </div>
-      </div>`;
-  }).join('');
-
-  document.getElementById('ordersBody').innerHTML = html;
-}
-
-// ─── MODAL ────────────────────────────────────────────────────────────────────
+        </div>`;
+    }).join('');
+    document.getElementById('ordersBody').innerHTML = html;
+  }
+  // ─── MODAL ────────────────────────────────────────────────────────────────────
   function openModal(name) {
     const emp = EMPLOYEES.find(e => e.name === name);
     const { from, to } = getDateRange();
